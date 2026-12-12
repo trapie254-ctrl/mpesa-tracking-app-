@@ -3,14 +3,19 @@ package com.example.mpesatracker
 import android.Manifest
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
+import android.app.AlertDialog
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.provider.Telephony
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -24,6 +29,7 @@ import androidx.recyclerview.widget.RecyclerView
 import java.text.NumberFormat
 import java.text.SimpleDateFormat
 import java.util.*
+import kotlin.math.max
 
 enum class TxCategory(val label: String, val shortCode: String) {
     EXPENSE("Sent / Paid", "OUT"),
@@ -91,11 +97,13 @@ object MpesaParser {
         val now = Calendar.getInstance()
         val startDay = (now.clone() as Calendar).apply { set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
         val startMonth = (now.clone() as Calendar).apply { set(Calendar.DAY_OF_MONTH, 1); set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
+        val sevenDaysAgo = startDay - 6L * 24 * 60 * 60 * 1000
+        val queryStart = minOf(startMonth, sevenDaysAgo)
         val txs = mutableListOf<MpesaTx>()
         val seen = HashSet<String>()
         ctx.contentResolver.query(
             Telephony.Sms.Inbox.CONTENT_URI, arrayOf(Telephony.Sms.ADDRESS, Telephony.Sms.BODY, Telephony.Sms.DATE),
-            "${Telephony.Sms.DATE} >= ?", arrayOf(startMonth.toString()), "${Telephony.Sms.DATE} DESC"
+            "${Telephony.Sms.DATE} >= ?", arrayOf(queryStart.toString()), "${Telephony.Sms.DATE} DESC"
         )?.use { c ->
             val a = c.getColumnIndexOrThrow(Telephony.Sms.ADDRESS)
             val b = c.getColumnIndexOrThrow(Telephony.Sms.BODY)
@@ -111,16 +119,98 @@ object MpesaParser {
             if (lMpesa == null && tx.mpesaBal != null) lMpesa = tx.mpesaBal
             if (lMshwari == null && tx.mshwariBal != null) lMshwari = tx.mshwariBal
             if (lFuliza == null && tx.fulizaOut != null) lFuliza = tx.fulizaOut
-            mFees += tx.fee
-            when (tx.category) {
-                TxCategory.EXPENSE, TxCategory.WITHDRAW, TxCategory.AIRTIME -> { mSpent += tx.amount; if (tx.timestampMs >= startDay) tSpent += tx.amount + tx.fee }
-                TxCategory.INCOME -> { mIn += tx.amount; if (tx.timestampMs >= startDay) tIn += tx.amount }
-                TxCategory.MSHWARI_SAVE -> mSave += tx.amount
-                TxCategory.FULIZA_REPAY -> mRepay += tx.amount
-                else -> {}
+            if (tx.timestampMs >= startMonth) {
+                mFees += tx.fee
+                when (tx.category) {
+                    TxCategory.EXPENSE, TxCategory.WITHDRAW, TxCategory.AIRTIME -> { mSpent += tx.amount; if (tx.timestampMs >= startDay) tSpent += tx.amount + tx.fee }
+                    TxCategory.INCOME -> { mIn += tx.amount; if (tx.timestampMs >= startDay) tIn += tx.amount }
+                    TxCategory.MSHWARI_SAVE -> mSave += tx.amount
+                    TxCategory.FULIZA_REPAY -> mRepay += tx.amount
+                    else -> {}
+                }
             }
         }
         return Summary(tSpent, tIn, mSpent, mIn, mFees, mSave, mRepay, lMpesa, lMshwari, lFuliza, txs)
+    }
+}
+
+class InOutBarChartView(context: Context) : View(context) {
+    private val inTotals = DoubleArray(7)
+    private val outTotals = DoubleArray(7)
+    private val dayLabels = Array(7) { "" }
+    private var animProgress = 1f
+
+    private val inPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#10B981") }
+    private val outPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F43F5E") }
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E2E8F0"); strokeWidth = 2f }
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#64748B"); textAlign = Paint.Align.CENTER; textSize = 26f
+    }
+    private val rect = RectF()
+
+    fun setData(txs: List<MpesaTx>) {
+        inTotals.fill(0.0); outTotals.fill(0.0)
+        val dayFmt = SimpleDateFormat("EEE", Locale.getDefault())
+        val base = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0); set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+        }
+        val dayStarts = LongArray(7)
+        for (i in 0..6) {
+            val c = (base.clone() as Calendar).apply { add(Calendar.DAY_OF_YEAR, i - 6) }
+            dayStarts[i] = c.timeInMillis
+            dayLabels[i] = dayFmt.format(c.time)
+        }
+        for (tx in txs) {
+            for (i in 0..6) {
+                val end = dayStarts[i] + 24L * 60 * 60 * 1000
+                if (tx.timestampMs in dayStarts[i] until end) {
+                    when (tx.category) {
+                        TxCategory.INCOME -> inTotals[i] += tx.amount
+                        TxCategory.EXPENSE, TxCategory.WITHDRAW, TxCategory.AIRTIME -> outTotals[i] += tx.amount + tx.fee
+                        else -> {}
+                    }
+                    break
+                }
+            }
+        }
+        ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 750L; interpolator = DecelerateInterpolator()
+            addUpdateListener { animProgress = it.animatedValue as Float; invalidate() }
+            start()
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat(); val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val bottomPad = 42f; val topPad = 14f
+        val chartH = h - bottomPad - topPad
+        val maxVal = max(100.0, max(inTotals.maxOrNull() ?: 0.0, outTotals.maxOrNull() ?: 0.0))
+
+        canvas.drawLine(0f, topPad + chartH, w, topPad + chartH, gridPaint)
+        canvas.drawLine(0f, topPad + chartH * 0.5f, w, topPad + chartH * 0.5f, gridPaint)
+
+        val groupW = w / 7f
+        val barW = (groupW * 0.28f).coerceAtLeast(8f)
+        val gap = 4f
+        val radius = 8f
+
+        for (i in 0..6) {
+            val cx = groupW * i + groupW / 2f
+            val inH = ((inTotals[i] / maxVal) * chartH * animProgress).toFloat()
+            val outH = ((outTotals[i] / maxVal) * chartH * animProgress).toFloat()
+
+            if (inH > 1f) {
+                rect.set(cx - barW - gap / 2f, topPad + chartH - inH, cx - gap / 2f, topPad + chartH)
+                canvas.drawRoundRect(rect, radius, radius, inPaint)
+            }
+            if (outH > 1f) {
+                rect.set(cx + gap / 2f, topPad + chartH - outH, cx + barW + gap / 2f, topPad + chartH)
+                canvas.drawRoundRect(rect, radius, radius, outPaint)
+            }
+            canvas.drawText(dayLabels[i], cx, h - 10f, labelPaint)
+        }
     }
 }
 
@@ -137,8 +227,7 @@ class TxAdapter(private val dp: (Int) -> Int) : RecyclerView.Adapter<TxAdapter.V
     override fun onCreateViewHolder(p: ViewGroup, vt: Int): VH {
         val ctx = p.context
         val row = LinearLayout(ctx).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
             background = GradientDrawable().apply { setColor(Color.WHITE); setStroke(dp(1), Color.parseColor("#E2E8F0")); cornerRadius = dp(16).toFloat() }
             layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) }
@@ -192,13 +281,17 @@ class TxAdapter(private val dp: (Int) -> Int) : RecyclerView.Adapter<TxAdapter.V
 
 class MainActivity : AppCompatActivity() {
     private lateinit var heroCard: LinearLayout
+    private lateinit var cSpent: LinearLayout
     private lateinit var tvBal: TextView
     private lateinit var tvMonth: TextView
+    private lateinit var tvSpentLabel: TextView
     private lateinit var tvSpent: TextView
     private lateinit var tvIn: TextView
+    private lateinit var tvMshwariLabel: TextView
     private lateinit var tvMshwari: TextView
     private lateinit var tvFuliza: TextView
     private lateinit var pbGoal: ProgressBar
+    private lateinit var barChart: InOutBarChartView
     private lateinit var adapter: TxAdapter
     private lateinit var filters: List<Button>
     private var last: Summary? = null
@@ -209,6 +302,10 @@ class MainActivity : AppCompatActivity() {
         setColor(Color.parseColor(bg)); setStroke(dp(1), Color.parseColor(border)); cornerRadius = dp(r).toFloat()
     }
 
+    private fun prefs() = getSharedPreferences("mpesa_tracker_prefs", Context.MODE_PRIVATE)
+    private fun getGoal() = prefs().getFloat("mshwari_goal", 3000f).toDouble()
+    private fun getDailyLimit() = prefs().getFloat("daily_limit", 0f).toDouble()
+
     private val smsLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) refresh() else Toast.makeText(this, "Enable 'Allow restricted settings' in App Info -> 3 dots for SMS access.", Toast.LENGTH_LONG).show()
     }
@@ -217,12 +314,12 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#F1F5F9"))
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setPadding(dp(14), dp(14), dp(14), dp(14))
         }
 
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val title = TextView(this).apply {
-            text = "M-PESA Tracker"; textSize = 22f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#0F172A"))
+            text = "M-PESA Tracker"; textSize = 21f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#0F172A"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val btnScan = Button(this).apply {
@@ -233,46 +330,70 @@ class MainActivity : AppCompatActivity() {
             }
         }
         top.addView(title); top.addView(btnScan)
-        root.addView(top, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(12) })
+        root.addView(top, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
 
         heroCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(18), dp(18), dp(18))
-            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(Color.parseColor("#065F46"), Color.parseColor("#059669"), Color.parseColor("#0D9488"))).apply { cornerRadius = dp(20).toFloat() }
+            orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(Color.parseColor("#065F46"), Color.parseColor("#059669"), Color.parseColor("#0D9488"))).apply { cornerRadius = dp(18).toFloat() }
         }
         heroCard.addView(TextView(this).apply { text = "M-PESA BALANCE"; textSize = 11f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#A7F3D0")) })
-        tvBal = TextView(this).apply { text = "Ksh --"; textSize = 28f; setTypeface(null, Typeface.BOLD); setTextColor(Color.WHITE) }
+        tvBal = TextView(this).apply { text = "Ksh --"; textSize = 26f; setTypeface(null, Typeface.BOLD); setTextColor(Color.WHITE) }
         tvMonth = TextView(this).apply { text = "Month Out: Ksh 0"; textSize = 12f; setTextColor(Color.parseColor("#ECFDF5")) }
         heroCard.addView(tvBal); heroCard.addView(tvMonth)
-        root.addView(heroCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        root.addView(heroCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
 
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val cSpent = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = card("#FFF1F2", "#FECDD3"); setPadding(dp(12), dp(12), dp(12), dp(12)) }
-        cSpent.addView(TextView(this).apply { text = "TODAY SPENT"; textSize = 11f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#BE123C")) })
-        tvSpent = TextView(this).apply { text = "Ksh 0"; textSize = 18f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#9F1239")) }
-        cSpent.addView(tvSpent)
-        val cIn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = card("#ECFDF5", "#A7F3D0"); setPadding(dp(12), dp(12), dp(12), dp(12)) }
-        cIn.addView(TextView(this).apply { text = "TODAY RECEIVED"; textSize = 11f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#047857")) })
-        tvIn = TextView(this).apply { text = "Ksh 0"; textSize = 18f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#065F46")) }
+        cSpent = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = card("#FFF1F2", "#FECDD3"); setPadding(dp(10), dp(10), dp(10), dp(10))
+            setOnClickListener { promptNumber("Daily Spending Limit (Ksh)", "Enter 0 to turn off", getDailyLimit()) { v -> prefs().edit().putFloat("daily_limit", v.toFloat()).apply(); refresh() } }
+        }
+        tvSpentLabel = TextView(this).apply { text = "TODAY SPENT (TAP LIMIT)"; textSize = 10f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#BE123C")) }
+        tvSpent = TextView(this).apply { text = "Ksh 0"; textSize = 17f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#9F1239")) }
+        cSpent.addView(tvSpentLabel); cSpent.addView(tvSpent)
+
+        val cIn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = card("#ECFDF5", "#A7F3D0"); setPadding(dp(10), dp(10), dp(10), dp(10)) }
+        cIn.addView(TextView(this).apply { text = "TODAY RECEIVED"; textSize = 10f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#047857")) })
+        tvIn = TextView(this).apply { text = "Ksh 0"; textSize = 17f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#065F46")) }
         cIn.addView(tvIn)
-        row1.addView(cSpent, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        row1.addView(cIn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
-        root.addView(row1, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        row1.addView(cSpent, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) })
+        row1.addView(cIn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(5) })
+        root.addView(row1, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
 
         val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val cMs = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = card("#EFF6FF", "#BFDBFE"); setPadding(dp(12), dp(12), dp(12), dp(12)) }
-        cMs.addView(TextView(this).apply { text = "M-SHWARI (GOAL 3K)"; textSize = 11f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#0369A1")) })
-        tvMshwari = TextView(this).apply { text = "Ksh 0 saved"; textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#0C4A6E")) }
+        val cMs = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = card("#EFF6FF", "#BFDBFE"); setPadding(dp(10), dp(10), dp(10), dp(10))
+            setOnClickListener { promptNumber("Monthly M-Shwari Goal (Ksh)", "e.g. 3000 or 5000", getGoal()) { v -> if (v > 0) { prefs().edit().putFloat("mshwari_goal", v.toFloat()).apply(); refresh() } } }
+        }
+        tvMshwariLabel = TextView(this).apply { text = "M-SHWARI (TAP GOAL)"; textSize = 10f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#0369A1")) }
+        tvMshwari = TextView(this).apply { text = "Ksh 0 saved"; textSize = 12f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#0C4A6E")) }
         pbGoal = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100; progressTintList = ColorStateList.valueOf(Color.parseColor("#0284C7")); progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#BAE6FD"))
         }
-        cMs.addView(tvMshwari); cMs.addView(pbGoal, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(8)).apply { topMargin = dp(6) })
-        val cFl = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = card("#FFFBEB", "#FDE68A"); setPadding(dp(12), dp(12), dp(12), dp(12)) }
-        cFl.addView(TextView(this).apply { text = "FULIZA STATUS"; textSize = 11f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#B45309")) })
-        tvFuliza = TextView(this).apply { text = "Owed: Ksh 0"; textSize = 13f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#78350F")) }
+        cMs.addView(tvMshwariLabel); cMs.addView(tvMshwari); cMs.addView(pbGoal, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply { topMargin = dp(4) })
+
+        val cFl = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; background = card("#FFFBEB", "#FDE68A"); setPadding(dp(10), dp(10), dp(10), dp(10)) }
+        cFl.addView(TextView(this).apply { text = "FULIZA STATUS"; textSize = 10f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#B45309")) })
+        tvFuliza = TextView(this).apply { text = "Owed: Ksh 0"; textSize = 12f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#78350F")) }
         cFl.addView(tvFuliza)
-        row2.addView(cMs, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        row2.addView(cFl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
-        root.addView(row2, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        row2.addView(cMs, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(5) })
+        row2.addView(cFl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(5) })
+        root.addView(row2, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
+
+        // 7-Day Money In vs Money Out Graph Card
+        val chartCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = card("#FFFFFF", "#E2E8F0"); setPadding(dp(12), dp(10), dp(12), dp(8))
+        }
+        val chartHeader = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        chartHeader.addView(TextView(this).apply {
+            text = "7-DAY CASHFLOW"; textSize = 10f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#334155"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        chartHeader.addView(TextView(this).apply { text = "● In   "; textSize = 11f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#10B981")) })
+        chartHeader.addView(TextView(this).apply { text = "● Out"; textSize = 11f; setTypeface(null, Typeface.BOLD); setTextColor(Color.parseColor("#F43F5E")) })
+        chartCard.addView(chartHeader)
+        barChart = InOutBarChartView(this)
+        chartCard.addView(barChart, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(105)).apply { topMargin = dp(4) })
+        root.addView(chartCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
 
         val fRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val bAll = Button(this).apply { text = "All"; textSize = 12f }
@@ -280,7 +401,7 @@ class MainActivity : AppCompatActivity() {
         val bMs = Button(this).apply { text = "M-Shwari"; textSize = 12f }
         val bFl = Button(this).apply { text = "Fuliza"; textSize = 12f }
         filters = listOf(bAll, bToday, bMs, bFl)
-        filters.forEach { b -> fRow.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply { marginEnd = dp(8) }) }
+        filters.forEach { b -> fRow.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply { marginEnd = dp(8) }) }
         val hScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(fRow) }
         root.addView(hScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) })
 
@@ -297,6 +418,17 @@ class MainActivity : AppCompatActivity() {
         heroCard.alpha = 0f; heroCard.translationY = 36f
         heroCard.animate().alpha(1f).translationY(0f).setDuration(450L).setInterpolator(DecelerateInterpolator()).start()
         checkAndLoad()
+    }
+
+    private fun promptNumber(title: String, hint: String, current: Double, onSave: (Double) -> Unit) {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            this.hint = hint
+            if (current > 0) setText(current.toInt().toString())
+        }
+        AlertDialog.Builder(this).setTitle(title).setView(input)
+            .setPositiveButton("Save") { _, _ -> onSave(input.text.toString().toDoubleOrNull() ?: 0.0) }
+            .setNegativeButton("Cancel", null).show()
     }
 
     private fun countUp(tv: TextView, value: Double) {
@@ -317,12 +449,31 @@ class MainActivity : AppCompatActivity() {
         if (s.latestMpesaBal != null) countUp(tvBal, s.latestMpesaBal) else tvBal.text = "Ksh --"
         countUp(tvSpent, s.todaySpent); countUp(tvIn, s.todayIncome)
         tvMonth.text = "Month Out: Ksh ${numFmt.format(s.monthSpent)}  •  In: Ksh ${numFmt.format(s.monthIncome)}  •  Fees: Ksh ${numFmt.format(s.monthFees)}"
+
+        val limit = getDailyLimit()
+        if (limit > 0 && s.todaySpent >= limit) {
+            cSpent.background = card("#FEE2E2", "#EF4444")
+            tvSpentLabel.text = "OVER LIMIT (KSH ${numFmt.format(limit)})"
+            Toast.makeText(this, "Daily limit of Ksh ${numFmt.format(limit)} reached!", Toast.LENGTH_LONG).show()
+        } else if (limit > 0) {
+            cSpent.background = card("#FFF1F2", "#FECDD3")
+            tvSpentLabel.text = "TODAY SPENT (LIMIT ${numFmt.format(limit)})"
+        } else {
+            cSpent.background = card("#FFF1F2", "#FECDD3")
+            tvSpentLabel.text = "TODAY SPENT (TAP LIMIT)"
+        }
+
+        val goal = getGoal()
+        tvMshwariLabel.text = "M-SHWARI (GOAL ${numFmt.format(goal)})"
         val msBal = s.latestMshwariBal?.let { "Bal Ksh ${numFmt.format(it)}" } ?: "Bal --"
         tvMshwari.text = "Ksh ${numFmt.format(s.monthMshwariSaved)} saved ($msBal)"
-        val pct = ((s.monthMshwariSaved / 3000.0) * 100.0).toInt().coerceIn(0, 100)
+        val pct = ((s.monthMshwariSaved / goal.coerceAtLeast(1.0)) * 100.0).toInt().coerceIn(0, 100)
         ObjectAnimator.ofInt(pbGoal, "progress", 0, pct).apply { duration = 800L; interpolator = DecelerateInterpolator(); start() }
+
         val fl = s.latestFulizaOut?.let { "Ksh ${numFmt.format(it)}" } ?: "Ksh 0"
         tvFuliza.text = "Owed: $fl  •  Repaid: Ksh ${numFmt.format(s.monthFulizaRepaid)}"
+
+        barChart.setData(s.txs)
         adapter.submit(s.txs)
     }
 
